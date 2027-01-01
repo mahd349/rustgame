@@ -1,5 +1,6 @@
 // src/util.rs
 use macroquad::prelude::*;
+use std::f32::consts::{PI, TAU};
 
 pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
     v.max(lo).min(hi)
@@ -36,6 +37,36 @@ pub fn w2s(p: Vec2, cam: Vec2, zoom: f32) -> Vec2 {
         (p.x - cam.x) * zoom + screen_width() * 0.5,
         (p.y - cam.y) * zoom + screen_height() * 0.5,
     )
+}
+
+// Zero-length input must never produce NaN velocities.
+pub fn unit(v: Vec2) -> Vec2 {
+    let l = v.length();
+    if l > 1e-4 {
+        v / l
+    } else {
+        vec2(1.0, 0.0)
+    }
+}
+
+pub fn dist2(a: Vec2, b: Vec2) -> f32 {
+    let d = a - b;
+    d.x * d.x + d.y * d.y
+}
+
+pub fn ang_diff(target: f32, current: f32) -> f32 {
+    let mut d = (target - current) % TAU;
+    if d > PI {
+        d -= TAU;
+    }
+    if d < -PI {
+        d += TAU;
+    }
+    d
+}
+
+pub fn turn_to(current: f32, target: f32, max_step: f32) -> f32 {
+    current + ang_diff(target, current).clamp(-max_step, max_step)
 }
 
 // Deterministic per-chunk RNG so streamed decor is stable when revisited.

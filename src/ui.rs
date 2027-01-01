@@ -26,6 +26,125 @@ pub fn contains(r: Rect, p: Vec2) -> bool {
     p.x >= r.0 && p.x <= r.0 + r.2 && p.y >= r.1 && p.y <= r.1 + r.3
 }
 
+// src/ui.rs — append these items (existing items stay unchanged)
+
+pub fn slider_row(rc: Rect, label: &str, value: f32, accent: u32, mouse: Vec2) -> Rect {
+    draw_rectangle(rc.0, rc.1, rc.2, rc.3, hex(0x061a26, 0.78));
+    draw_rectangle_lines(rc.0, rc.1, rc.2, rc.3, 1.0, hex(content::CYAN, 0.14));
+    draw_text(label, rc.0 + 12.0, rc.1 + rc.3 * 0.5 + 5.0, 13, hex(content::PEARL, 0.92));
+    let tw = 138.0f32.min(rc.2 * 0.42);
+    let tx = rc.0 + rc.2 - tw - 52.0;
+    let ty = rc.1 + rc.3 * 0.5;
+    let track = (tx, rc.1 + 4.0, tw, rc.3 - 8.0);
+    let hover = contains(track, mouse);
+    let v = value.clamp(0.0, 1.0);
+    draw_rectangle(tx, ty - 3.0, tw, 6.0, hex(0x0a2130, 0.95));
+    draw_rectangle(tx, ty - 3.0, tw * v, 6.0, hex(accent, 0.9));
+    draw_rectangle_lines(tx, ty - 3.0, tw, 6.0, 1.0, hex(accent, 0.35));
+    let kx = tx + tw * v;
+    draw_circle(kx, ty, if hover { 9.0 } else { 7.5 }, hex(0xffffff, 0.92));
+    draw_circle(kx, ty, if hover { 6.0 } else { 5.0 }, hex(accent, 0.95));
+    text_right(&format!("{:.0}", v * 100.0), rc.0 + rc.2 - 12.0, ty + 5.0, 12, hex(content::SLATE, 0.95));
+    track
+}
+
+pub fn toggle(rc: Rect, label: &str, on: bool, accent: u32, hover: bool) {
+    draw_rectangle(rc.0, rc.1, rc.2, rc.3, hex(0x061a26, 0.78));
+    draw_rectangle_lines(rc.0, rc.1, rc.2, rc.3, 1.0, hex(if on { accent } else { content::DIM }, if hover { 0.7 } else { 0.25 }));
+    draw_text(label, rc.0 + 12.0, rc.1 + rc.3 * 0.5 + 5.0, 12, hex(if on { content::PEARL } else { content::DIM }, 0.95));
+    let w = 40.0;
+    let x = rc.0 + rc.2 - w - 12.0;
+    let y = rc.1 + rc.3 * 0.5 - 9.0;
+    draw_rectangle(x, y, w, 18.0, hex(if on { accent } else { 0x2a4356 }, 0.35));
+    draw_rectangle_lines(x, y, w, 18.0, 1.0, hex(if on { accent } else { content::DIM }, 0.6));
+    draw_circle(if on { x + w - 9.0 } else { x + 9.0 }, y + 9.0, 7.0, hex(if on { accent } else { content::DIM }, 0.95));
+}
+
+/// glyph: 0 speaker, 1 muted speaker, 2 question mark
+pub fn icon_button(rc: Rect, glyph: u8, accent: u32, hover: bool) {
+    draw_rectangle(rc.0, rc.1, rc.2, rc.3, hex(0x08202e, if hover { 0.96 } else { 0.82 }));
+    draw_rectangle_lines(rc.0, rc.1, rc.2, rc.3, if hover { 2.0 } else { 1.0 }, hex(accent, if hover { 0.9 } else { 0.35 }));
+    let cx = rc.0 + rc.2 * 0.5;
+    let cy = rc.1 + rc.3 * 0.5;
+    let c = hex(if hover { accent } else { content::SLATE }, 0.95);
+    if glyph == 2 {
+        text_center("?", cx, cy + 7.0, 19, c);
+        return;
+    }
+    draw_rectangle(cx - 11.0, cy - 4.0, 5.0, 8.0, c);
+    draw_triangle(vec2(cx - 6.0, cy - 4.0), vec2(cx - 6.0, cy + 4.0), vec2(cx + 1.0, cy + 9.0), c);
+    draw_triangle(vec2(cx - 6.0, cy - 4.0), vec2(cx + 1.0, cy + 9.0), vec2(cx + 1.0, cy - 9.0), c);
+    if glyph == 0 {
+        for k in 0..2 {
+            let r = 5.0 + k as f32 * 4.0;
+            let mut prev: Option<Vec2> = None;
+            for i in 0..=6 {
+                let a = -0.7 + i as f32 * 1.4 / 6.0;
+                let p = vec2(cx + 2.0 + a.cos() * r, cy + a.sin() * r);
+                if let Some(q) = prev {
+                    draw_line(q.x, q.y, p.x, p.y, 1.6, c);
+                }
+                prev = Some(p);
+            }
+        }
+    } else {
+        let red = hex(content::RED, 0.95);
+        draw_line(cx + 5.0, cy - 5.0, cx + 12.0, cy + 5.0, 2.0, red);
+        draw_line(cx + 12.0, cy - 5.0, cx + 5.0, cy + 5.0, 2.0, red);
+    }
+}
+
+pub fn scrollbar(track: Rect, visible_frac: f32, pos_frac: f32, hover: bool) {
+    draw_rectangle(track.0, track.1, track.2, track.3, hex(0x0a2130, 0.9));
+    draw_rectangle_lines(track.0, track.1, track.2, track.3, 1.0, hex(content::CYAN, 0.16));
+    let th = (track.3 * visible_frac.clamp(0.06, 1.0)).max(20.0);
+    let ty = track.1 + (track.3 - th) * pos_frac.clamp(0.0, 1.0);
+    draw_rectangle(track.0, ty, track.2, th, hex(if hover { content::AMBER } else { content::CYAN }, 0.85));
+    draw_rectangle_lines(track.0, ty, track.2, th, 1.0, hex(0xffffff, 0.2));
+}
+
+pub fn section(title: &str, x: f32, y: f32, accent: u32) {
+    draw_text(title, x, y, 13, hex(accent, 0.95));
+    let w = measure_text(title, None, 13, 1.0).width;
+    draw_line(x + w + 8.0, y - 4.0, x + w + 70.0, y - 4.0, 1.0, hex(accent, 0.3));
+}
+
+pub fn key_row(rc: Rect, key: &str, desc: &str) {
+    draw_rectangle(rc.0, rc.1, rc.2, rc.3, hex(0x061a26, 0.7));
+    draw_rectangle_lines(rc.0, rc.1, rc.2, rc.3, 1.0, hex(content::CYAN, 0.12));
+    let kw = measure_text(key, None, 11, 1.0).width + 14.0;
+    draw_rectangle(rc.0 + 8.0, rc.1 + 5.0, kw, rc.3 - 10.0, hex(content::CYAN, 0.12));
+    draw_rectangle_lines(rc.0 + 8.0, rc.1 + 5.0, kw, rc.3 - 10.0, 1.0, hex(content::CYAN, 0.35));
+    draw_text(key, rc.0 + 15.0, rc.1 + rc.3 * 0.5 + 4.0, 11, hex(content::CYAN, 0.95));
+    draw_text(desc, rc.0 + 18.0 + kw, rc.1 + rc.3 * 0.5 + 4.0, 12, hex(content::SLATE, 0.95));
+}
+
+/// Keeps the whole menu inside short viewports instead of pushing buttons off-screen.
+pub fn fit_menu(mut l: MenuLayout, sh: f32) -> MenuLayout {
+    let last = l.records[2];
+    let needed = last.1 + last.3 + 62.0;
+    let limit = sh - 14.0;
+    if needed <= limit {
+        return l;
+    }
+    let k = (limit / needed).max(0.5);
+    for r in l.species.iter_mut() {
+        r.1 *= k;
+        r.3 = (r.3 * k).max(96.0);
+    }
+    for r in l.diff.iter_mut() {
+        r.1 *= k;
+        r.3 = (r.3 * k).max(56.0);
+    }
+    l.start.1 *= k;
+    l.start.3 = (l.start.3 * k).max(42.0);
+    for r in l.records.iter_mut() {
+        r.1 *= k;
+        r.3 = (r.3 * k).max(48.0);
+    }
+    l
+}
+
 pub fn menu_layout(sw: f32, sh: f32) -> MenuLayout {
     let narrow = sw < 760.0;
     let cw = if narrow { sw * 0.86 } else { (sw * 0.86).min(920.0) };

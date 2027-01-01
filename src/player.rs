@@ -4,7 +4,8 @@ use std::f32::consts::TAU;
 
 use macroquad::prelude::*;
 
-use crate::content::{self, SPECIES, P_ARMOR, P_CRIT, P_DASH, P_GREED, P_HASTE, P_MAGNET, P_MIGHT, P_PIERCE, P_REGEN, P_SWIFT, P_THORNS, P_VITAL};
+use crate::content::{self, NEST_COUNT, N_BLINK, N_CURRENT, N_FORTUNE, N_FURY, N_HULL, N_LURE,
+    P_ARMOR, P_CRIT, P_DASH, P_GREED, P_HASTE, P_MAGNET, P_MIGHT, P_PIERCE, P_REGEN, P_SWIFT, P_THORNS, P_VITAL, SPECIES};
 use crate::render::Renderer;
 use crate::util::{clampf, damp, hex, rand_f, unit, w2s};
 use crate::weapons::WeaponState;
@@ -63,6 +64,12 @@ pub struct Player {
     pub species: usize,
     pub weapons: [WeaponState; content::WEAPON_COUNT],
     pub passives: [u8; content::PASSIVE_COUNT],
+    pub nest: [u8; NEST_COUNT],
+    pub potions: [u8; 3],
+    pub relics: u32,
+    pub rage_t: f32,
+    pub ward_t: f32,
+    pub slow_t: f32,
     pub stats: Stats,
     pub level: u32,
     pub xp: f32,
@@ -75,7 +82,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(species: usize, pos: Vec2) -> Self {
+    pub fn new(species: usize, pos: Vec2, nest: [u8; NEST_COUNT]) -> Self {
         let def = &SPECIES[species];
         let mut weapons = [WeaponState::default(); content::WEAPON_COUNT];
         weapons[def.weapon_id] = WeaponState {
@@ -99,6 +106,12 @@ impl Player {
             species,
             weapons,
             passives: [0; content::PASSIVE_COUNT],
+            nest,
+            potions: [1, 0, 0],
+            relics: 0,
+            rage_t: 0.0,
+            ward_t: 0.0,
+            slow_t: 0.0,
             stats: Stats::default(),
             level: 1,
             xp: 0.0,
@@ -125,23 +138,30 @@ impl Player {
     pub fn recalc(&mut self) {
         let def = &SPECIES[self.species];
         let lv = |id: usize| self.passives[id] as f32;
+        let nv = |id: usize| self.nest[id] as f32;
         let prev = self.max_hp;
+        let rage = if self.rage_t > 0.0 { 1.4 } else { 1.0 };
         self.stats = Stats {
-            dmg_mul: (1.0 + 0.12 * lv(P_MIGHT)) * (1.0 + 0.06 * self.polish as f32),
+            dmg_mul: (1.0 + 0.12 * lv(P_MIGHT) + 0.05 * nv(N_FURY))
+                * (1.0 + 0.06 * self.polish as f32)
+                * (1.0 + content::RELIC_DMG * self.relics as f32)
+                * rage,
             rate_mul: 1.0 / (1.0 + 0.09 * lv(P_HASTE)),
-            speed: def.speed * (1.0 + 0.07 * lv(P_SWIFT)),
+            speed: def.speed * (1.0 + 0.07 * lv(P_SWIFT) + 0.04 * nv(N_CURRENT))
+                * if self.rage_t > 0.0 { 1.15 } else { 1.0 },
             regen: 0.55 * lv(P_REGEN),
-            magnet: def.magnet * (1.0 + 0.28 * lv(P_MAGNET)),
+            magnet: def.magnet * (1.0 + 0.28 * lv(P_MAGNET) + 0.14 * nv(N_LURE)),
             crit: (def.crit + 0.07 * lv(P_CRIT)).min(0.8),
             armor: clampf(1.0 - (1.0 - def.armor) * (1.0 - 0.07 * lv(P_ARMOR)), 0.0, 0.66),
-            dash_cd: def.dash_cd * 0.86f32.powf(lv(P_DASH)),
+            dash_cd: def.dash_cd * 0.86f32.powf(lv(P_DASH)) * 0.93f32.powf(nv(N_BLINK)),
             dash_dmg: 22.0 * lv(P_DASH),
             pierce: self.passives[P_PIERCE],
             proj_spd: 1.0 + 0.08 * lv(P_PIERCE),
-            greed: 0.18 * lv(P_GREED),
+            greed: 0.18 * lv(P_GREED) + 0.09 * nv(N_FORTUNE),
             thorns: self.passives[P_THORNS],
         };
-        self.max_hp = (def.hp + 22.0 * lv(P_VITAL) + self.bonus_hp).round();
+        self.max_hp = (def.hp + 22.0 * lv(P_VITAL) + 10.0 * nv(N_HULL)
+            + content::RELIC_HP * self.relics as f32 + self.bonus_hp).round();
         if self.max_hp > prev {
             self.hp += self.max_hp - prev;
         }
@@ -165,13 +185,16 @@ impl Player {
     }
 
     pub fn take_damage(&mut self, dmg: f32, world: &mut World) -> bool {
-        if !self.alive || self.inv > 0.0 || self.dash_t > 0.0 {
+        if !self.alive || self.inv > 0.0 || self.dash_t > 0.0 || dmg <= 0.0 {
             return false;
         }
         if self.shield > 0 {
             self.shield -= 1;
             self.inv = 0.8;
             world.burst(self.pos, 22, content::VIOLET, 180.0, 0.6, 5.0);
+            if self.shield == 0 {
+                self.ward_t = 0.0;
+            }
             return false;
         }
         let d = (dmg * (1.0 - self.stats.armor)).max(1.0);
@@ -193,6 +216,23 @@ impl Player {
         self.inv = (self.inv - dt).max(0.0);
         self.hurt = (self.hurt - dt).max(0.0);
         self.dash_cd = (self.dash_cd - dt).max(0.0);
+        self.slow_t = (self.slow_t - dt).max(0.0);
+        if self.rage_t > 0.0 {
+            self.rage_t -= dt;
+            if self.rage_t <= 0.0 {
+                self.rage_t = 0.0;
+                self.recalc();
+            } else if rand_f(0.0, 1.0) < dt * 12.0 {
+                world.burst(self.pos, 1, content::MAGENTA, 40.0, 0.4, 2.6);
+            }
+        }
+        if self.ward_t > 0.0 {
+            self.ward_t -= dt;
+            if self.ward_t <= 0.0 {
+                self.ward_t = 0.0;
+                self.shield = 0;
+            }
+        }
         if self.stats.regen > 0.0 && self.hp < self.max_hp {
             self.heal(self.stats.regen * dt);
         }
@@ -215,7 +255,8 @@ impl Player {
             self.pos += self.dash_dir * 760.0 * dt;
             world.burst(self.pos, 1, content::VIOLET, 30.0, 0.3, 3.0);
         } else {
-            let target = input.axis * self.stats.speed;
+            let slow = if self.slow_t > 0.0 { 0.6 } else { 1.0 };
+            let target = input.axis * self.stats.speed * slow;
             self.vel.x = damp(self.vel.x, target.x, 7.0, dt);
             self.vel.y = damp(self.vel.y, target.y, 7.0, dt);
             self.pos += self.vel * dt;
@@ -273,8 +314,17 @@ impl Player {
         draw_circle(s.x - pr * 0.22, s.y - pr * 0.24, pr * 0.26, hex(0xffffff, 0.9 * blink));
         let ring = if self.hurt > 0.0 { 0xffffff } else { 0x7ef9ff };
         draw_circle_lines(s.x, s.y, pr * pu, 2.0 * zoom, hex(ring, 0.9 * blink));
+        if self.rage_t > 0.0 {
+            draw_circle_lines(s.x, s.y, pr * 1.35, 2.0 * zoom, hex(content::MAGENTA, 0.4 + (t * 8.0).sin() * 0.2));
+        }
         if self.shield > 0 {
-            draw_circle_lines(s.x, s.y, pr * 1.6, 2.5 * zoom, hex(content::VIOLET, 0.6 + (t * 6.0).sin() * 0.2));
+            for k in 0..self.shield.min(3) {
+                draw_circle_lines(s.x, s.y, pr * (1.6 + k as f32 * 0.16), 2.2 * zoom,
+                    hex(content::VIOLET, 0.55 + (t * 6.0 + k as f32).sin() * 0.2));
+            }
+        }
+        if self.slow_t > 0.0 {
+            draw_circle_lines(s.x, s.y, pr * 2.1, 1.6, hex(content::LIME, 0.35));
         }
         if self.dash_cd > 0.0 {
             let k = 1.0 - self.dash_cd / self.stats.dash_cd;

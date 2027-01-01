@@ -43,7 +43,10 @@ impl World {
         w.set_quality(quality);
         w
     }
-
+// src/world.rs  — add this method inside `impl World` (rest of the file unchanged)
+    pub fn particle_count(&self) -> usize {
+        self.particles.len()
+    }
     pub fn set_quality(&mut self, quality: u8) {
         self.quality = quality;
         let count = if quality == 0 { 70 } else { 130 };

@@ -7,6 +7,10 @@ use crate::content::{MERCY_MAX, NEST, NEST_COUNT, SPECIES, UNLOCK_COST};
 pub struct Settings {
     pub shake: bool,
     pub quality: u8,
+    pub auto_quality: bool,
+    pub music: f32,
+    pub sfx: f32,
+    pub muted: bool,
 }
 
 #[derive(Clone)]
@@ -36,7 +40,14 @@ impl Default for SaveData {
             total_kills: 0,
             species: 0,
             difficulty: 1,
-            settings: Settings { shake: true, quality: 1 },
+            settings: Settings {
+                shake: true,
+                quality: 1,
+                auto_quality: true,
+                music: 0.55,
+                sfx: 0.8,
+                muted: false,
+            },
             nest: [0; NEST_COUNT],
             unlocked: [true, false, false],
             deaths_since_record: 0,
@@ -63,9 +74,14 @@ impl SaveData {
                 s.total_kills = v["total_kills"].as_u64().unwrap_or(0) as u32;
                 s.species = (v["species"].as_u64().unwrap_or(0) as usize).min(SPECIES.len() - 1);
                 s.difficulty = (v["difficulty"].as_u64().unwrap_or(1) as usize).min(crate::content::DIFFS.len() - 1);
-                s.settings.shake = v["settings"]["shake"].as_bool().unwrap_or(true);
-                s.settings.quality = (v["settings"]["quality"].as_u64().unwrap_or(1) as u8).min(1);
                 s.deaths_since_record = v["deaths"].as_u64().unwrap_or(0) as u32;
+                let st = &v["settings"];
+                s.settings.shake = st["shake"].as_bool().unwrap_or(true);
+                s.settings.quality = (st["quality"].as_u64().unwrap_or(1) as u8).min(1);
+                s.settings.auto_quality = st["auto"].as_bool().unwrap_or(true);
+                s.settings.music = (st["music"].as_f64().unwrap_or(0.55) as f32).clamp(0.0, 1.0);
+                s.settings.sfx = (st["sfx"].as_f64().unwrap_or(0.8) as f32).clamp(0.0, 1.0);
+                s.settings.muted = st["muted"].as_bool().unwrap_or(false);
                 for i in 0..NEST_COUNT {
                     s.nest[i] = (v["nest"][i].as_u64().unwrap_or(0) as u8).min(NEST[i].max);
                 }
@@ -109,7 +125,14 @@ impl SaveData {
             "deaths": self.deaths_since_record,
             "nest": self.nest.to_vec(),
             "unlocked": self.unlocked.to_vec(),
-            "settings": { "shake": self.settings.shake, "quality": self.settings.quality },
+            "settings": {
+                "shake": self.settings.shake,
+                "quality": self.settings.quality,
+                "auto": self.settings.auto_quality,
+                "music": self.settings.music,
+                "sfx": self.settings.sfx,
+                "muted": self.settings.muted,
+            },
         });
         write_platform(KEY, &v.to_string());
     }

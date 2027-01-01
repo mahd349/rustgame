@@ -25,8 +25,6 @@ struct Sched {
 pub struct Wave {
     pub n: usize,
     pub t: f32,
-    pub total: u32,
-    pub rest: f32,
     cursor: usize,
     sched: Vec<Sched>,
     pub portals: Vec<Portal>,
@@ -55,7 +53,7 @@ pub fn build(n: usize, diff: &DiffDef) -> Wave {
         sched.push(Sched { t, kind, elite });
     }
     sched.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-    Wave { n, t: 0.0, total: count as u32, rest: 0.0, cursor: 0, sched, portals: Vec::new() }
+    Wave { n, t: 0.0, cursor: 0, sched, portals: Vec::new() }
 }
 
 pub fn update(w: &mut Wave, dt: f32, player: Vec2, alive: usize, out: &mut Vec<SpawnReq>) -> bool {

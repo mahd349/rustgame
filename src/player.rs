@@ -4,15 +4,48 @@ use std::f32::consts::TAU;
 
 use macroquad::prelude::*;
 
-use crate::content::{self, SPECIES};
+use crate::content::{self, SPECIES, P_ARMOR, P_CRIT, P_DASH, P_GREED, P_HASTE, P_MAGNET, P_MIGHT, P_PIERCE, P_REGEN, P_SWIFT, P_THORNS, P_VITAL};
 use crate::render::Renderer;
-use crate::util::{damp, hex, rand_f, unit, w2s};
+use crate::util::{clampf, damp, hex, rand_f, unit, w2s};
+use crate::weapons::WeaponState;
 use crate::world::World;
 use crate::FrameInput;
 
 struct TrailPoint {
     p: Vec2,
     life: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Stats {
+    pub dmg_mul: f32,
+    pub rate_mul: f32,
+    pub speed: f32,
+    pub regen: f32,
+    pub magnet: f32,
+    pub crit: f32,
+    pub armor: f32,
+    pub dash_cd: f32,
+    pub dash_dmg: f32,
+    pub pierce: u8,
+    pub proj_spd: f32,
+    pub greed: f32,
+    pub thorns: u8,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            dmg_mul: 1.0, rate_mul: 1.0, speed: 236.0, regen: 0.0, magnet: 96.0,
+            crit: 0.0, armor: 0.0, dash_cd: 1.7, dash_dmg: 0.0, pierce: 0,
+            proj_spd: 1.0, greed: 0.0, thorns: 0,
+        }
+    }
+}
+
+pub fn xp_need(level: u32) -> f32 {
+    let l = level as f32;
+    (6.0 + l * 4.6 + l.powf(1.62)).round()
 }
 
 pub struct Player {
@@ -27,16 +60,31 @@ pub struct Player {
     pub inv: f32,
     pub hurt: f32,
     pub alive: bool,
-    pub atk_cd: f32,
-    pub orbit_ang: f32,
-    trail: VecDeque<TrailPoint>,
     pub species: usize,
+    pub weapons: [WeaponState; content::WEAPON_COUNT],
+    pub passives: [u8; content::PASSIVE_COUNT],
+    pub stats: Stats,
+    pub level: u32,
+    pub xp: f32,
+    pub need: f32,
+    pub polish: u32,
+    pub bonus_hp: f32,
+    pub shield: u32,
+    pub thorns_pending: bool,
+    trail: VecDeque<TrailPoint>,
 }
 
 impl Player {
     pub fn new(species: usize, pos: Vec2) -> Self {
         let def = &SPECIES[species];
-        Self {
+        let mut weapons = [WeaponState::default(); content::WEAPON_COUNT];
+        weapons[def.weapon_id] = WeaponState {
+            lvl: 1,
+            cd: 0.3,
+            ang: rand_f(0.0, TAU),
+            dir: if rand_f(0.0, 1.0) < 0.5 { 1.0 } else { -1.0 },
+        };
+        let mut p = Self {
             pos,
             vel: vec2(0.0, 0.0),
             face: -std::f32::consts::FRAC_PI_2,
@@ -48,24 +96,89 @@ impl Player {
             inv: 1.0,
             hurt: 0.0,
             alive: true,
-            atk_cd: 0.3,
-            orbit_ang: rand_f(0.0, TAU),
-            trail: VecDeque::new(),
             species,
+            weapons,
+            passives: [0; content::PASSIVE_COUNT],
+            stats: Stats::default(),
+            level: 1,
+            xp: 0.0,
+            need: xp_need(1),
+            polish: 0,
+            bonus_hp: 0.0,
+            shield: 0,
+            thorns_pending: false,
+            trail: VecDeque::new(),
+        };
+        p.recalc();
+        p.hp = p.max_hp;
+        p
+    }
+
+    pub fn weapon_count(&self) -> usize {
+        self.weapons.iter().filter(|w| w.lvl > 0).count()
+    }
+
+    pub fn passive_count(&self) -> usize {
+        self.passives.iter().filter(|&&l| l > 0).count()
+    }
+
+    pub fn recalc(&mut self) {
+        let def = &SPECIES[self.species];
+        let lv = |id: usize| self.passives[id] as f32;
+        let prev = self.max_hp;
+        self.stats = Stats {
+            dmg_mul: (1.0 + 0.12 * lv(P_MIGHT)) * (1.0 + 0.06 * self.polish as f32),
+            rate_mul: 1.0 / (1.0 + 0.09 * lv(P_HASTE)),
+            speed: def.speed * (1.0 + 0.07 * lv(P_SWIFT)),
+            regen: 0.55 * lv(P_REGEN),
+            magnet: def.magnet * (1.0 + 0.28 * lv(P_MAGNET)),
+            crit: (def.crit + 0.07 * lv(P_CRIT)).min(0.8),
+            armor: clampf(1.0 - (1.0 - def.armor) * (1.0 - 0.07 * lv(P_ARMOR)), 0.0, 0.66),
+            dash_cd: def.dash_cd * 0.86f32.powf(lv(P_DASH)),
+            dash_dmg: 22.0 * lv(P_DASH),
+            pierce: self.passives[P_PIERCE],
+            proj_spd: 1.0 + 0.08 * lv(P_PIERCE),
+            greed: 0.18 * lv(P_GREED),
+            thorns: self.passives[P_THORNS],
+        };
+        self.max_hp = (def.hp + 22.0 * lv(P_VITAL) + self.bonus_hp).round();
+        if self.max_hp > prev {
+            self.hp += self.max_hp - prev;
         }
+        self.hp = self.hp.min(self.max_hp);
     }
 
     pub fn heal(&mut self, v: f32) {
         self.hp = (self.hp + v).min(self.max_hp);
     }
 
+    pub fn add_xp(&mut self, v: f32) -> u32 {
+        self.xp += v * (1.0 + self.stats.greed);
+        let mut levels = 0;
+        while self.xp >= self.need {
+            self.xp -= self.need;
+            self.level += 1;
+            self.need = xp_need(self.level);
+            levels += 1;
+        }
+        levels
+    }
+
     pub fn take_damage(&mut self, dmg: f32, world: &mut World) -> bool {
         if !self.alive || self.inv > 0.0 || self.dash_t > 0.0 {
             return false;
         }
-        self.hp -= dmg.max(1.0);
+        if self.shield > 0 {
+            self.shield -= 1;
+            self.inv = 0.8;
+            world.burst(self.pos, 22, content::VIOLET, 180.0, 0.6, 5.0);
+            return false;
+        }
+        let d = (dmg * (1.0 - self.stats.armor)).max(1.0);
+        self.hp -= d;
         self.inv = 0.62;
         self.hurt = 0.3;
+        self.thorns_pending = self.stats.thorns > 0;
         world.burst(self.pos, 14, content::RED, 180.0, 0.55, 5.0);
         if self.hp <= 0.0 {
             self.hp = 0.0;
@@ -80,8 +193,9 @@ impl Player {
         self.inv = (self.inv - dt).max(0.0);
         self.hurt = (self.hurt - dt).max(0.0);
         self.dash_cd = (self.dash_cd - dt).max(0.0);
-        self.orbit_ang += 1.6 * dt;
-        let def = &SPECIES[self.species];
+        if self.stats.regen > 0.0 && self.hp < self.max_hp {
+            self.heal(self.stats.regen * dt);
+        }
         let mut dashed = false;
         if input.dash && self.dash_cd <= 0.0 && self.dash_t <= 0.0 && self.alive {
             let d = match input.dash_target {
@@ -91,7 +205,7 @@ impl Player {
             };
             self.dash_dir = d;
             self.dash_t = 0.19;
-            self.dash_cd = def.dash_cd;
+            self.dash_cd = self.stats.dash_cd;
             self.inv = self.inv.max(0.26);
             world.burst(self.pos, 12, content::VIOLET, 150.0, 0.45, 4.0);
             dashed = true;
@@ -101,7 +215,7 @@ impl Player {
             self.pos += self.dash_dir * 760.0 * dt;
             world.burst(self.pos, 1, content::VIOLET, 30.0, 0.3, 3.0);
         } else {
-            let target = input.axis * def.speed;
+            let target = input.axis * self.stats.speed;
             self.vel.x = damp(self.vel.x, target.x, 7.0, dt);
             self.vel.y = damp(self.vel.y, target.y, 7.0, dt);
             self.pos += self.vel * dt;
@@ -159,9 +273,11 @@ impl Player {
         draw_circle(s.x - pr * 0.22, s.y - pr * 0.24, pr * 0.26, hex(0xffffff, 0.9 * blink));
         let ring = if self.hurt > 0.0 { 0xffffff } else { 0x7ef9ff };
         draw_circle_lines(s.x, s.y, pr * pu, 2.0 * zoom, hex(ring, 0.9 * blink));
+        if self.shield > 0 {
+            draw_circle_lines(s.x, s.y, pr * 1.6, 2.5 * zoom, hex(content::VIOLET, 0.6 + (t * 6.0).sin() * 0.2));
+        }
         if self.dash_cd > 0.0 {
-            let def = &SPECIES[self.species];
-            let k = 1.0 - self.dash_cd / def.dash_cd;
+            let k = 1.0 - self.dash_cd / self.stats.dash_cd;
             let start = -std::f32::consts::FRAC_PI_2;
             let segs = 20;
             let mut prev: Option<Vec2> = None;

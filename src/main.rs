@@ -1,21 +1,30 @@
 // src/main.rs
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod combat;
 mod content;
+mod enemy;
+mod hud;
 mod player;
 mod render;
 mod save;
+mod spatial;
 mod ui;
 mod util;
+mod wave;
 mod world;
 
 use macroquad::prelude::*;
 
-use content::{DIFFS, SPECIES, STEP};
+use combat::{Blast, Bullet, EBullet, Events, SpawnReq};
+use content::{COMBO_WINDOW, DIFFS, ENEMIES, MAX_EBULLETS, MAX_ENEMIES, PLAYER_RADIUS, SPECIES, STEP};
+use enemy::Enemy;
 use player::Player;
 use render::Renderer;
 use save::SaveData;
-use util::{clampf, damp, hex, rand_f};
+use spatial::Spatial;
+use util::{clampf, damp, dist2, hex, rand_f, unit};
+use wave::Wave;
 use world::World;
 
 fn window_conf() -> Conf {
@@ -32,17 +41,42 @@ fn window_conf() -> Conf {
 enum State {
     Menu,
     Playing,
+    Dying,
+    Over,
     Paused,
 }
 
 pub struct FrameInput {
     pub axis: Vec2,
     pub dash: bool,
+    pub dash_target: Option<Vec2>,
     pub pause: bool,
     pub confirm: bool,
     pub digit: Option<usize>,
     pub mouse: Vec2,
     pub click: bool,
+}
+
+pub struct Run {
+    pub time: f32,
+    pub score: u32,
+    pub kills: u32,
+    pub pearls: u32,
+    pub wave: usize,
+    pub combo: u32,
+    pub combo_t: f32,
+    pub best_combo: u32,
+    pub wave_kills: u32,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self { time: 0.0, score: 0, kills: 0, pearls: 0, wave: 1, combo: 0, combo_t: 0.0, best_combo: 0, wave_kills: 0 }
+    }
+
+    pub fn mult(&self) -> f32 {
+        1.0 + (self.combo as f32 * 0.04).min(2.0)
+    }
 }
 
 struct App {
@@ -54,13 +88,30 @@ struct App {
     cam: Vec2,
     shake: f32,
     t: f32,
-    run_time: f32,
+    run: Run,
+    enemies: Vec<Enemy>,
+    bullets: Vec<Bullet>,
+    ebullets: Vec<EBullet>,
+    blasts: Vec<Blast>,
+    wave: Wave,
+    grid: Spatial,
+    events: Events,
+    intents: Vec<enemy::Intent>,
+    scratch: Vec<Vec2>,
+    nb: Vec<usize>,
+    die_t: f32,
+    next_id: u32,
+    banner: (String, String, f32),
+    banner_max: f32,
+    over_earned: u32,
+    over_record: bool,
 }
 
 impl App {
     fn new() -> Self {
         let save = SaveData::load();
         let quality = save.settings.quality;
+        let diff = DIFFS[save.difficulty];
         Self {
             state: State::Menu,
             world: World::new(quality),
@@ -69,7 +120,23 @@ impl App {
             cam: vec2(0.0, 0.0),
             shake: 0.0,
             t: 0.0,
-            run_time: 0.0,
+            run: Run::new(),
+            enemies: Vec::new(),
+            bullets: Vec::new(),
+            ebullets: Vec::new(),
+            blasts: Vec::new(),
+            wave: wave::build(1, &diff),
+            grid: Spatial::new(96.0),
+            events: Events::new(),
+            intents: Vec::new(),
+            scratch: Vec::new(),
+            nb: Vec::new(),
+            die_t: 0.0,
+            next_id: 1,
+            banner: (String::new(), String::new(), 0.0),
+            banner_max: 1.0,
+            over_earned: 0,
+            over_record: false,
             save,
         }
     }
@@ -78,25 +145,175 @@ impl App {
         clampf(screen_width().min(screen_height()) / 720.0, 0.62, 1.3)
     }
 
+    fn set_banner(&mut self, title: &str, sub: &str, time: f32) {
+        self.banner = (title.to_owned(), sub.to_owned(), time);
+        self.banner_max = time.max(0.01);
+    }
+
     fn start_run(&mut self) {
         self.player = Player::new(self.save.species, vec2(0.0, 0.0));
         self.cam = self.player.pos;
-        self.run_time = 0.0;
+        self.run = Run::new();
+        self.enemies.clear();
+        self.bullets.clear();
+        self.ebullets.clear();
+        self.blasts.clear();
+        self.events.clear();
         self.world.clear_particles();
+        self.wave = wave::build(1, &DIFFS[self.save.difficulty]);
+        self.die_t = 0.0;
+        self.shake = 0.0;
         self.state = State::Playing;
+        self.set_banner("WAVE 1", "Hold the light.", 2.0);
     }
 
     fn bank_run(&mut self) {
+        self.over_record = self.run.score > self.save.best_score;
+        self.over_earned = self.run.pearls;
+        self.save.pearls += self.run.pearls;
         self.save.total_runs += 1;
-        if self.run_time > self.save.best_time {
-            self.save.best_time = self.run_time;
-        }
+        self.save.total_kills += self.run.kills;
+        self.save.best_score = self.save.best_score.max(self.run.score);
+        self.save.best_wave = self.save.best_wave.max(self.run.wave as u32);
+        self.save.best_time = self.save.best_time.max(self.run.time);
         self.save.persist();
+    }
+
+    fn spawn(&mut self, req: SpawnReq) {
+        if self.enemies.len() >= MAX_ENEMIES {
+            return;
+        }
+        let d = &DIFFS[self.save.difficulty];
+        let e = enemy::make(self.next_id, req.kind, req.pos, self.wave.n, d.hp, d.dmg, req.elite);
+        self.next_id += 1;
+        self.world.burst(e.pos, 8, ENEMIES[req.kind].color, 120.0, 0.45, 4.0);
+        self.enemies.push(e);
+    }
+
+    fn step_playing(&mut self, dt: f32, input: &FrameInput) {
+        self.run.time += dt;
+        self.events.clear();
+
+        self.scratch.clear();
+        for e in &self.enemies {
+            self.scratch.push(e.pos);
+        }
+        self.grid.rebuild(&self.scratch);
+
+        if self.player.update(dt, input, &mut self.world) && self.save.settings.shake {
+            self.shake += 3.0;
+        }
+        combat::starter_fire(&mut self.player, &self.enemies, &mut self.bullets, &mut self.world, dt);
+
+        enemy::think(
+            &self.enemies,
+            &self.grid,
+            self.player.pos,
+            self.player.alive,
+            dt,
+            &mut self.intents,
+            &mut self.events,
+            &mut self.nb,
+        );
+        enemy::apply(&mut self.enemies, &self.intents, dt);
+
+        for s in self.events.shots.drain(..) {
+            if self.ebullets.len() < MAX_EBULLETS {
+                self.ebullets.push(s);
+            }
+        }
+        for b in self.events.blasts.drain(..) {
+            if self.blasts.len() < 40 {
+                self.blasts.push(b);
+            }
+        }
+        while let Some(req) = self.events.spawns.pop() {
+            self.spawn(req);
+        }
+
+        combat::update_bullets(&mut self.bullets, &mut self.enemies, &self.grid, &mut self.world, dt, &mut self.nb);
+        combat::orbit_hits(&self.player, &mut self.enemies, &mut self.world);
+        combat::dash_hits(&self.player, &mut self.enemies, &mut self.world);
+        combat::update_ebullets(&mut self.ebullets, &mut self.player, &mut self.world, dt);
+        combat::update_blasts(&mut self.blasts, &mut self.player, &mut self.world, &mut self.events.shake, dt);
+
+        let score_mul = DIFFS[self.save.difficulty].score;
+        enemy::reap(&mut self.enemies, &mut self.run, &mut self.world, &mut self.events, score_mul);
+        while let Some(req) = self.events.spawns.pop() {
+            self.spawn(req);
+        }
+        for b in self.events.blasts.drain(..) {
+            if self.blasts.len() < 40 {
+                self.blasts.push(b);
+            }
+        }
+
+        let pp = self.player.pos;
+        let mut died = false;
+        for e in self.enemies.iter_mut() {
+            if e.dead || e.touch_cd > 0.0 {
+                continue;
+            }
+            if dist2(e.pos, pp) < (e.radius + PLAYER_RADIUS * 0.9).powi(2) {
+                e.touch_cd = 0.85;
+                e.vel -= unit(pp - e.pos) * 150.0;
+                if self.player.take_damage(e.dmg, &mut self.world) {
+                    died = true;
+                }
+            }
+        }
+
+        if self.wave.rest > 0.0 {
+            self.wave.rest -= dt;
+            if self.wave.rest <= 0.0 {
+                let n = self.wave.n + 1;
+                self.wave = wave::build(n, &DIFFS[self.save.difficulty]);
+                self.run.wave = n;
+                self.run.wave_kills = 0;
+                self.set_banner(&format!("WAVE {}", n), "The dark comes back.", 1.8);
+            }
+        } else {
+            let cleared = wave::update(&mut self.wave, dt, pp, self.enemies.len(), &mut self.events.spawns);
+            while let Some(req) = self.events.spawns.pop() {
+                self.spawn(req);
+            }
+            if cleared {
+                let bonus = 3 + self.wave.n as u32;
+                self.run.pearls += bonus;
+                self.run.score += (120.0 * self.wave.n as f32 * score_mul).round() as u32;
+                self.player.heal(self.player.max_hp * 0.08);
+                self.wave.rest = 2.6;
+                self.set_banner("WAVE CLEARED", &format!("+{} pearls", bonus), 2.2);
+            }
+        }
+
+        if self.run.combo_t > 0.0 {
+            self.run.combo_t -= dt;
+            if self.run.combo_t <= 0.0 {
+                self.run.combo = 0;
+            }
+        }
+
+        let look = vec2(self.player.face.cos(), self.player.face.sin()) * 42.0;
+        self.cam.x = damp(self.cam.x, self.player.pos.x + look.x, 6.0, dt);
+        self.cam.y = damp(self.cam.y, self.player.pos.y + look.y, 6.0, dt);
+        self.world.update(dt, self.cam, self.t);
+
+        if self.save.settings.shake {
+            self.shake = (self.shake + self.events.shake).min(26.0);
+        }
+        self.events.shake = 0.0;
+
+        if died || !self.player.alive {
+            self.state = State::Dying;
+            self.die_t = 1.1;
+        }
     }
 
     fn update(&mut self, dt: f32, input: &FrameInput) {
         self.t += dt;
         self.shake = damp(self.shake, 0.0, 6.0, dt);
+        self.banner.2 = (self.banner.2 - dt).max(0.0);
         match self.state {
             State::Menu => {
                 self.cam = vec2((self.t * 0.05).sin() * 240.0, (self.t * 0.04).cos() * 180.0);
@@ -131,14 +348,24 @@ impl App {
                     self.state = State::Paused;
                     return;
                 }
-                self.run_time += dt;
-                if self.player.update(dt, input, &mut self.world) && self.save.settings.shake {
-                    self.shake = (self.shake + 3.0).min(10.0);
+                self.step_playing(dt, input);
+            }
+            State::Dying => {
+                self.die_t -= dt;
+                self.world.update_ambient(dt * 0.5, self.t);
+                if self.die_t <= 0.0 {
+                    self.bank_run();
+                    self.state = State::Over;
                 }
-                let look = vec2(self.player.face.cos(), self.player.face.sin()) * 42.0;
-                self.cam.x = damp(self.cam.x, self.player.pos.x + look.x, 6.0, dt);
-                self.cam.y = damp(self.cam.y, self.player.pos.y + look.y, 6.0, dt);
-                self.world.update(dt, self.cam, self.t);
+            }
+            State::Over => {
+                self.world.update_ambient(dt * 0.4, self.t);
+                let l = hud::over_layout(screen_width(), screen_height());
+                if input.confirm || (input.click && ui::contains(l.retry, input.mouse)) {
+                    self.start_run();
+                } else if input.click && ui::contains(l.menu, input.mouse) {
+                    self.state = State::Menu;
+                }
             }
             State::Paused => {
                 self.world.update_ambient(dt, self.t);
@@ -180,17 +407,36 @@ impl App {
         self.world.draw_whale(&mut self.renderer);
         self.world.draw(&mut self.renderer, cam, zoom, self.t);
         if self.state != State::Menu {
-            self.player.draw(&mut self.renderer, cam, zoom, self.t);
+            wave::draw_portals(&self.wave, &mut self.renderer, cam, zoom, self.t);
+            combat::draw_blasts(&self.blasts, &mut self.renderer, cam, zoom);
+            for e in &self.enemies {
+                enemy::draw(e, &mut self.renderer, cam, zoom, self.t);
+            }
+            combat::draw_ebullets(&self.ebullets, &mut self.renderer, cam, zoom);
+            if self.player.alive {
+                self.player.draw(&mut self.renderer, cam, zoom, self.t);
+                combat::draw_orbit(&self.player, &mut self.renderer, cam, zoom);
+            }
+            combat::draw_bullets(&self.bullets, &mut self.renderer, cam, zoom);
         }
         self.world.draw_particles(&mut self.renderer, cam, zoom);
         self.world.draw_snow(true);
         self.renderer.vignette();
         match self.state {
             State::Menu => self.draw_menu(sw, sh),
-            State::Playing => self.draw_hud(sw, sh),
+            State::Playing | State::Dying => {
+                hud::draw(&mut self.renderer, &self.run, &self.player, sw, sh);
+                if self.banner.2 > 0.0 {
+                    hud::banner(&self.banner.0, &self.banner.1, self.banner.2 / self.banner_max, sw, sh);
+                }
+            }
             State::Paused => {
-                self.draw_hud(sw, sh);
+                hud::draw(&mut self.renderer, &self.run, &self.player, sw, sh);
                 self.draw_pause(sw, sh);
+            }
+            State::Over => {
+                let l = hud::over_layout(sw, sh);
+                hud::draw_over(&self.run, &l, self.over_earned, self.over_record, mouse_position().into());
             }
         }
     }
@@ -217,10 +463,9 @@ impl App {
             ui::diff_button(*r, &DIFFS[i], self.save.difficulty == i, ui::contains(*r, mouse));
         }
         ui::button(layout.start, "DIVE IN", content::CYAN, ui::contains(layout.start, mouse), true);
-        let best = self.save.best_time;
         let vals = [
-            ("BEST TIME", format!("{:02}:{:02}", (best / 60.0) as i32, (best % 60.0) as i32)),
-            ("DIVES", self.save.total_runs.to_string()),
+            ("BEST WAVE", self.save.best_wave.to_string()),
+            ("BEST SCORE", self.save.best_score.to_string()),
             ("PEARLS", self.save.pearls.to_string()),
         ];
         for (i, r) in layout.records.iter().enumerate() {
@@ -233,29 +478,6 @@ impl App {
             12,
             hex(content::DIM, 0.9),
         );
-    }
-
-    fn draw_hud(&mut self, sw: f32, sh: f32) {
-        let p = &self.player;
-        ui::panel((12.0, 12.0, 252.0, 78.0), content::CYAN);
-        let hp_ratio = clampf(p.hp / p.max_hp, 0.0, 1.0);
-        let hp_rgb = if hp_ratio <= 0.28 {
-            content::RED
-        } else if hp_ratio <= 0.55 {
-            content::AMBER
-        } else {
-            content::OK
-        };
-        ui::bar(24.0, 30.0, 228.0, 12.0, hp_ratio, hp_rgb, "HULL", &format!("{}/{}", p.hp.ceil() as i32, p.max_hp as i32));
-        let def = &SPECIES[p.species];
-        let dk = if p.dash_cd > 0.0 { 1.0 - p.dash_cd / def.dash_cd } else { 1.0 };
-        ui::bar(24.0, 62.0, 228.0, 8.0, dk, content::VIOLET, "DASH", if dk >= 1.0 { "READY" } else { "..." });
-        let mins = (self.run_time / 60.0) as i32;
-        let secs = (self.run_time % 60.0) as i32;
-        let depth = (40.0 + self.player.pos.y * 0.1).max(0.0) as i32;
-        ui::text_right(&format!("{:02}:{:02}", mins, secs), sw - 16.0, 30.0, 20, hex(content::PEARL, 0.95));
-        ui::text_right(&format!("-{} m", depth), sw - 16.0, 52.0, 14, hex(content::SLATE, 0.9));
-        ui::text_center("WASD swim | SPACE dash | ESC pause", sw * 0.5, sh - 14.0, 13, hex(content::DIM, 0.9));
     }
 
     fn draw_pause(&mut self, sw: f32, sh: f32) {
@@ -279,6 +501,7 @@ async fn main() {
     let mut app = App::new();
     let mut acc = 0.0f32;
     let mut pending_dash = false;
+    let mut pending_target: Option<Vec2> = None;
     let mut pending_pause = false;
     let mut pending_confirm = false;
     let mut pending_click = false;
@@ -310,6 +533,14 @@ async fn main() {
         if is_mouse_button_pressed(MouseButton::Left) {
             pending_click = true;
             pending_mouse = mouse_position().into();
+            if app.state == State::Playing {
+                pending_dash = true;
+                let z = app.zoom();
+                pending_target = Some(vec2(
+                    (pending_mouse.x - screen_width() * 0.5) / z + app.cam.x,
+                    (pending_mouse.y - screen_height() * 0.5) / z + app.cam.y,
+                ));
+            }
         }
         for touch in touches() {
             match touch.phase {
@@ -365,6 +596,7 @@ async fn main() {
             let input = FrameInput {
                 axis,
                 dash: pending_dash,
+                dash_target: pending_target,
                 pause: pending_pause,
                 confirm: pending_confirm,
                 digit: pending_digit,
@@ -372,6 +604,7 @@ async fn main() {
                 click: pending_click,
             };
             pending_dash = false;
+            pending_target = None;
             pending_pause = false;
             pending_confirm = false;
             pending_click = false;

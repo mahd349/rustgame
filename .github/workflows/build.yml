@@ -1,0 +1,73 @@
+# .github/workflows/build.yml
+name: build
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/zharfa.exe dist/zharfa.exe
+          Set-Content dist/README.txt "Run zharfa.exe. Press F12 for the debug console. If it crashes, send zharfa-crash.txt."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zharfa-windows
+          path: dist
+          if-no-files-found: error
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Build wasm
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Assemble site
+        run: |
+          mkdir -p site
+          cp web/index.html site/index.html
+          cp target/wasm32-unknown-unknown/release/zharfa.wasm site/zharfa.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zharfa-web
+          path: site
+      - uses: actions/configure-pages@v5
+        continue-on-error: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: web
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

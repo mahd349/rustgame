@@ -34,6 +34,23 @@ pub fn over_layout(sw: f32, sh: f32) -> OverLayout {
     OverLayout { panel: (x, y, w, h), stats, retry: (x + 30.0, y + h - 74.0, bw, 48.0), menu: (x + 40.0 + bw, y + h - 74.0, bw, 48.0) }
 }
 
+// src/hud.rs — append these two functions
+
+pub fn top_buttons(sw: f32, _sh: f32) -> Vec<Rect> {
+    vec![(sw - 104.0, 140.0, 40.0, 40.0), (sw - 56.0, 140.0, 40.0, 40.0)]
+}
+
+pub fn draw_top_buttons(r: &mut Renderer, rects: &[Rect], muted: bool, mouse: Vec2) {
+    for (i, rc) in rects.iter().enumerate() {
+        let hover = ui::contains(*rc, mouse);
+        let accent = if i == 0 { if muted { content::RED } else { content::CYAN } } else { content::AMBER };
+        ui::icon_button(*rc, if i == 0 { if muted { 1 } else { 0 } } else { 2 }, accent, hover);
+        if hover {
+            r.glow(rc.0 + rc.2 * 0.5, rc.1 + rc.3 * 0.5, 26.0, accent, 0.12);
+        }
+    }
+}
+
 pub struct DraftLayout {
     pub panel: Rect,
     pub cards: Vec<Rect>,

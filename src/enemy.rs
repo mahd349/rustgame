@@ -5,6 +5,7 @@ use macroquad::prelude::*;
 
 use crate::combat::{Blast, EBullet, Events, SpawnReq};
 use crate::content::{self, ENEMIES, E_BLOOMER, E_DARTER, E_DRIFTER, E_HERDER, E_LURKER, E_MINI, E_SPLITTER, E_SPITTER};
+use crate::pickups::{self, Pickup, PickupKind};
 use crate::render::Renderer;
 use crate::spatial::Spatial;
 use crate::util::{clampf, dist2, hex, rand_f, unit, w2s};
@@ -25,6 +26,7 @@ pub struct Enemy {
     pub flash: f32,
     pub touch_cd: f32,
     pub hit_cd: f32,
+    pub beam_cd: f32,
     pub state: u8,
     pub timer: f32,
     pub atk: f32,
@@ -64,6 +66,7 @@ pub fn make(id: u32, kind: usize, pos: Vec2, wave_n: usize, hp_mul: f32, dmg_mul
         flash: 0.0,
         touch_cd: 0.0,
         hit_cd: 0.0,
+        beam_cd: 0.0,
         state: 0,
         timer: rand_f(0.3, 1.4),
         atk: rand_f(0.8, 2.4),
@@ -306,12 +309,13 @@ pub fn apply(list: &mut [Enemy], intents: &[Intent], dt: f32) {
         e.flash = (e.flash - dt).max(0.0);
         e.touch_cd = (e.touch_cd - dt).max(0.0);
         e.hit_cd = (e.hit_cd - dt).max(0.0);
+        e.beam_cd = (e.beam_cd - dt).max(0.0);
         e.vel += (it.vel - e.vel) * k;
         e.pos += e.vel * dt;
     }
 }
 
-pub fn reap(list: &mut Vec<Enemy>, run: &mut Run, world: &mut crate::world::World, ev: &mut Events, score_mul: f32) {
+pub fn reap(list: &mut Vec<Enemy>, run: &mut Run, world: &mut crate::world::World, ev: &mut Events, score_mul: f32, drops: &mut Vec<Pickup>) {
     let mut i = 0;
     while i < list.len() {
         if !list[i].dead {
@@ -327,11 +331,25 @@ pub fn reap(list: &mut Vec<Enemy>, run: &mut Run, world: &mut crate::world::Worl
         run.best_combo = run.best_combo.max(run.combo);
         let elite_mul = if e.elite { 2.5 } else { 1.0 };
         run.score += (def.score as f32 * run.mult() * score_mul * elite_mul).round() as u32;
-        if e.elite {
-            run.pearls += 2;
-        }
         world.burst(e.pos, if e.elite { 22 } else { 10 }, def.color, 190.0, 0.6, 5.0);
         ev.shake += if e.elite { 5.0 } else { 1.4 };
+
+        let xp_total = def.xp as f32 * (1.0 + 0.05 * run.wave.saturating_sub(1) as f32) * if e.elite { 3.0 } else { 1.0 };
+        let gems = if e.elite { 4 } else { 1 };
+        for _ in 0..gems {
+            pickups::spawn(drops, e.pos + vec2(rand_f(-10.0, 10.0), rand_f(-10.0, 10.0)), PickupKind::Xp, xp_total / gems as f32);
+        }
+        if e.elite {
+            for _ in 0..2 {
+                pickups::spawn(drops, e.pos + vec2(rand_f(-14.0, 14.0), rand_f(-14.0, 14.0)), PickupKind::Pearl, 1.0);
+            }
+        } else if rand_f(0.0, 1.0) < 0.05 {
+            pickups::spawn(drops, e.pos, PickupKind::Pearl, 1.0);
+        }
+        if rand_f(0.0, 1.0) < 0.035 {
+            pickups::spawn(drops, e.pos, PickupKind::Heal, 14.0);
+        }
+
         if e.kind == E_SPLITTER {
             for _ in 0..2 {
                 let a = rand_f(0.0, TAU);

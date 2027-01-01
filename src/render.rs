@@ -14,19 +14,42 @@ pub struct Renderer {
 }
 
 impl Renderer {
+// src/render.rs — patch 2: replace `new`
     pub fn new() -> Self {
         Self {
             glow_cache: HashMap::new(),
             bg: make_bg(),
             ray: make_ray(),
             vignette: make_vignette(),
+            danger: make_danger(),
+            quality: 1,
         }
     }
 
-    pub fn glow(&mut self, x: f32, y: f32, radius: f32, rgb: u32, alpha: f32) {
-        if alpha <= 0.01 {
+    pub fn set_quality(&mut self, quality: u8) {
+        self.quality = quality.min(1);
+    }
+
+    pub fn danger(&self, alpha: f32) {
+        if alpha <= 0.004 {
             return;
         }
+        draw_texture_ex(
+            &self.danger,
+            0.0,
+            0.0,
+            Color::new(1.0, 1.0, 1.0, alpha.min(1.0)),
+            DrawTextureParams { dest_size: Some(vec2(screen_width(), screen_height())), ..Default::default() },
+        );
+    }
+
+// src/render.rs — patch 3: first lines of `glow`
+    pub fn glow(&mut self, x: f32, y: f32, radius: f32, rgb: u32, alpha: f32) {
+        if alpha <= 0.01 || (self.quality == 0 && alpha < 0.18) {
+            return;
+        }
+        let step = if self.quality == 0 { 10.0 } else { 6.0 };
+        let bucket = (((radius / step).round() as i32).max(1) as u32) * step as u32;
         let bucket = (((radius / 6.0).round() as i32).max(1) as u32) * 6;
         let key = (rgb, bucket);
         if !self.glow_cache.contains_key(&key) {
@@ -175,6 +198,27 @@ fn make_vignette() -> Texture2D {
             bytes[idx] = 1;
             bytes[idx + 1] = 4;
             bytes[idx + 2] = 10;
+            bytes[idx + 3] = (a * 255.0) as u8;
+        }
+    }
+    let t = Texture2D::from_rgba8(s, s, &bytes);
+    t.set_filter(FilterMode::Linear);
+    t
+}
+// src/render.rs — patch 4: append this function next to `make_vignette`
+fn make_danger() -> Texture2D {
+    let s = 192u16;
+    let mut bytes = vec![0u8; s as usize * s as usize * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let nx = (x as f32 - 96.0) / 96.0;
+            let ny = (y as f32 - 96.0) / 96.0;
+            let d = (nx * nx + ny * ny).sqrt() / std::f32::consts::SQRT_2;
+            let a = smoothstep(0.34, 1.0, d);
+            let idx = ((y * s + x) * 4) as usize;
+            bytes[idx] = 255;
+            bytes[idx + 1] = 40;
+            bytes[idx + 2] = 72;
             bytes[idx + 3] = (a * 255.0) as u8;
         }
     }

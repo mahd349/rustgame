@@ -3,8 +3,10 @@
 
 mod combat;
 mod content;
+mod draft;
 mod enemy;
 mod hud;
+mod pickups;
 mod player;
 mod render;
 mod save;
@@ -12,13 +14,16 @@ mod spatial;
 mod ui;
 mod util;
 mod wave;
+mod weapons;
 mod world;
 
 use macroquad::prelude::*;
 
-use combat::{Blast, Bullet, EBullet, Events, SpawnReq};
+use combat::{Blast, BoltFx, Bullet, EBullet, Events, Mine, NovaFx, SpawnReq};
 use content::{COMBO_WINDOW, DIFFS, ENEMIES, MAX_EBULLETS, MAX_ENEMIES, PLAYER_RADIUS, SPECIES, STEP};
+use draft::Card;
 use enemy::Enemy;
+use pickups::Pickup;
 use player::Player;
 use render::Renderer;
 use save::SaveData;
@@ -41,6 +46,8 @@ fn window_conf() -> Conf {
 enum State {
     Menu,
     Playing,
+    Draft,
+    WaveClear,
     Dying,
     Over,
     Paused,
@@ -52,6 +59,7 @@ pub struct FrameInput {
     pub dash_target: Option<Vec2>,
     pub pause: bool,
     pub confirm: bool,
+    pub reroll: bool,
     pub digit: Option<usize>,
     pub mouse: Vec2,
     pub click: bool,
@@ -67,11 +75,16 @@ pub struct Run {
     pub combo_t: f32,
     pub best_combo: u32,
     pub wave_kills: u32,
+    pub rerolls: u32,
+    pub reroll_cost: u32,
 }
 
 impl Run {
     fn new() -> Self {
-        Self { time: 0.0, score: 0, kills: 0, pearls: 0, wave: 1, combo: 0, combo_t: 0.0, best_combo: 0, wave_kills: 0 }
+        Self {
+            time: 0.0, score: 0, kills: 0, pearls: 0, wave: 1, combo: 0, combo_t: 0.0,
+            best_combo: 0, wave_kills: 0, rerolls: 0, reroll_cost: 4,
+        }
     }
 
     pub fn mult(&self) -> f32 {
@@ -93,6 +106,10 @@ struct App {
     bullets: Vec<Bullet>,
     ebullets: Vec<EBullet>,
     blasts: Vec<Blast>,
+    pickups: Vec<Pickup>,
+    mines: Vec<Mine>,
+    novas: Vec<NovaFx>,
+    bolts: Vec<BoltFx>,
     wave: Wave,
     grid: Spatial,
     events: Events,
@@ -105,6 +122,9 @@ struct App {
     banner_max: f32,
     over_earned: u32,
     over_record: bool,
+    cards: Vec<Card>,
+    draft_queue: u32,
+    wave_bonus: u32,
 }
 
 impl App {
@@ -125,6 +145,10 @@ impl App {
             bullets: Vec::new(),
             ebullets: Vec::new(),
             blasts: Vec::new(),
+            pickups: Vec::new(),
+            mines: Vec::new(),
+            novas: Vec::new(),
+            bolts: Vec::new(),
             wave: wave::build(1, &diff),
             grid: Spatial::new(96.0),
             events: Events::new(),
@@ -137,6 +161,9 @@ impl App {
             banner_max: 1.0,
             over_earned: 0,
             over_record: false,
+            cards: Vec::new(),
+            draft_queue: 0,
+            wave_bonus: 0,
             save,
         }
     }
@@ -158,7 +185,13 @@ impl App {
         self.bullets.clear();
         self.ebullets.clear();
         self.blasts.clear();
+        self.pickups.clear();
+        self.mines.clear();
+        self.novas.clear();
+        self.bolts.clear();
         self.events.clear();
+        self.cards.clear();
+        self.draft_queue = 0;
         self.world.clear_particles();
         self.wave = wave::build(1, &DIFFS[self.save.difficulty]);
         self.die_t = 0.0;
@@ -190,6 +223,59 @@ impl App {
         self.enemies.push(e);
     }
 
+    fn open_draft(&mut self) {
+        self.cards = draft::make_draft(&self.player);
+        self.state = State::Draft;
+        self.world.burst(self.player.pos, 30, content::LIME, 210.0, 0.8, 6.0);
+    }
+
+    fn pick_card(&mut self, i: usize) {
+        let Some(card) = self.cards.get(i).cloned() else { return };
+        draft::apply(&card, &mut self.player, &mut self.run, &mut self.world);
+        self.draft_queue = self.draft_queue.saturating_sub(1);
+        if self.draft_queue > 0 {
+            self.cards = draft::make_draft(&self.player);
+        } else {
+            self.state = State::Playing;
+        }
+    }
+
+    fn reroll(&mut self) {
+        if self.run.rerolls > 0 {
+            self.run.rerolls -= 1;
+        } else if self.run.pearls >= self.run.reroll_cost {
+            self.run.pearls -= self.run.reroll_cost;
+            self.run.reroll_cost += 3;
+        } else {
+            self.set_banner("NOT ENOUGH PEARLS", "", 1.1);
+            return;
+        }
+        self.cards = draft::make_draft(&self.player);
+    }
+
+    fn open_wave_clear(&mut self) {
+        let diff = &DIFFS[self.save.difficulty];
+        let bonus = ((3 + self.wave.n) as f32 * diff.score * (1.0 + self.player.stats.greed)).round() as u32;
+        self.run.pearls += bonus;
+        self.run.score += (120.0 * self.wave.n as f32 * diff.score * self.run.mult()).round() as u32;
+        self.player.heal(self.player.max_hp * 0.08);
+        self.wave_bonus = bonus;
+        self.cards = draft::make_rewards();
+        self.state = State::WaveClear;
+        self.world.burst(self.player.pos, 24, content::CYAN, 200.0, 0.7, 5.0);
+    }
+
+    fn pick_reward(&mut self, i: usize) {
+        let Some(card) = self.cards.get(i).cloned() else { return };
+        draft::apply(&card, &mut self.player, &mut self.run, &mut self.world);
+        let n = self.wave.n + 1;
+        self.wave = wave::build(n, &DIFFS[self.save.difficulty]);
+        self.run.wave = n;
+        self.run.wave_kills = 0;
+        self.state = State::Playing;
+        self.set_banner(&format!("WAVE {}", n), "The dark comes back.", 1.8);
+    }
+
     fn step_playing(&mut self, dt: f32, input: &FrameInput) {
         self.run.time += dt;
         self.events.clear();
@@ -203,17 +289,15 @@ impl App {
         if self.player.update(dt, input, &mut self.world) && self.save.settings.shake {
             self.shake += 3.0;
         }
-        combat::starter_fire(&mut self.player, &self.enemies, &mut self.bullets, &mut self.world, dt);
+
+        weapons::update(
+            &mut self.player, &mut self.enemies, &mut self.bullets, &mut self.mines,
+            &mut self.novas, &mut self.bolts, &mut self.world, dt,
+        );
 
         enemy::think(
-            &self.enemies,
-            &self.grid,
-            self.player.pos,
-            self.player.alive,
-            dt,
-            &mut self.intents,
-            &mut self.events,
-            &mut self.nb,
+            &self.enemies, &self.grid, self.player.pos, self.player.alive,
+            dt, &mut self.intents, &mut self.events, &mut self.nb,
         );
         enemy::apply(&mut self.enemies, &self.intents, dt);
 
@@ -232,13 +316,27 @@ impl App {
         }
 
         combat::update_bullets(&mut self.bullets, &mut self.enemies, &self.grid, &mut self.world, dt, &mut self.nb);
-        combat::orbit_hits(&self.player, &mut self.enemies, &mut self.world);
-        combat::dash_hits(&self.player, &mut self.enemies, &mut self.world);
         combat::update_ebullets(&mut self.ebullets, &mut self.player, &mut self.world, dt);
         combat::update_blasts(&mut self.blasts, &mut self.player, &mut self.world, &mut self.events.shake, dt);
+        combat::update_mines(&mut self.mines, &self.enemies, &mut self.novas, &mut self.world, &mut self.events, dt);
+        combat::update_novas(&mut self.novas, &mut self.enemies, &mut self.world, dt);
+        combat::update_bolts(&mut self.bolts, dt);
+        combat::dash_hits(&self.player, &mut self.enemies, &mut self.world);
+
+        if self.player.thorns_pending {
+            self.player.thorns_pending = false;
+            if self.novas.len() < weapons::MAX_NOVAS {
+                let lvl = self.player.stats.thorns as f32;
+                self.novas.push(NovaFx {
+                    pos: self.player.pos, max_r: 118.0, t: 0.0, dur: 0.4,
+                    dmg: (20.0 + 18.0 * lvl) * self.player.stats.dmg_mul,
+                    color: content::MAGENTA, crit: self.player.stats.crit, hits: Vec::new(),
+                });
+            }
+        }
 
         let score_mul = DIFFS[self.save.difficulty].score;
-        enemy::reap(&mut self.enemies, &mut self.run, &mut self.world, &mut self.events, score_mul);
+        enemy::reap(&mut self.enemies, &mut self.run, &mut self.world, &mut self.events, score_mul, &mut self.pickups);
         while let Some(req) = self.events.spawns.pop() {
             self.spawn(req);
         }
@@ -249,7 +347,6 @@ impl App {
         }
 
         let pp = self.player.pos;
-        let mut died = false;
         for e in self.enemies.iter_mut() {
             if e.dead || e.touch_cd > 0.0 {
                 continue;
@@ -257,34 +354,30 @@ impl App {
             if dist2(e.pos, pp) < (e.radius + PLAYER_RADIUS * 0.9).powi(2) {
                 e.touch_cd = 0.85;
                 e.vel -= unit(pp - e.pos) * 150.0;
-                if self.player.take_damage(e.dmg, &mut self.world) {
-                    died = true;
-                }
+                self.player.take_damage(e.dmg, &mut self.world);
             }
         }
 
-        if self.wave.rest > 0.0 {
-            self.wave.rest -= dt;
-            if self.wave.rest <= 0.0 {
-                let n = self.wave.n + 1;
-                self.wave = wave::build(n, &DIFFS[self.save.difficulty]);
-                self.run.wave = n;
-                self.run.wave_kills = 0;
-                self.set_banner(&format!("WAVE {}", n), "The dark comes back.", 1.8);
-            }
-        } else {
-            let cleared = wave::update(&mut self.wave, dt, pp, self.enemies.len(), &mut self.events.spawns);
-            while let Some(req) = self.events.spawns.pop() {
-                self.spawn(req);
-            }
-            if cleared {
-                let bonus = 3 + self.wave.n as u32;
-                self.run.pearls += bonus;
-                self.run.score += (120.0 * self.wave.n as f32 * score_mul).round() as u32;
-                self.player.heal(self.player.max_hp * 0.08);
-                self.wave.rest = 2.6;
-                self.set_banner("WAVE CLEARED", &format!("+{} pearls", bonus), 2.2);
-            }
+        if !self.player.alive {
+            self.state = State::Dying;
+            self.die_t = 1.1;
+            return;
+        }
+
+        let levels = pickups::update(&mut self.pickups, &mut self.player, &mut self.run, &mut self.world, dt);
+        self.draft_queue += levels;
+        if self.draft_queue > 0 {
+            self.open_draft();
+            return;
+        }
+
+        let cleared = wave::update(&mut self.wave, dt, pp, self.enemies.len(), &mut self.events.spawns);
+        while let Some(req) = self.events.spawns.pop() {
+            self.spawn(req);
+        }
+        if cleared {
+            self.open_wave_clear();
+            return;
         }
 
         if self.run.combo_t > 0.0 {
@@ -303,22 +396,19 @@ impl App {
             self.shake = (self.shake + self.events.shake).min(26.0);
         }
         self.events.shake = 0.0;
-
-        if died || !self.player.alive {
-            self.state = State::Dying;
-            self.die_t = 1.1;
-        }
     }
 
     fn update(&mut self, dt: f32, input: &FrameInput) {
         self.t += dt;
         self.shake = damp(self.shake, 0.0, 6.0, dt);
         self.banner.2 = (self.banner.2 - dt).max(0.0);
+        let sw = screen_width();
+        let sh = screen_height();
         match self.state {
             State::Menu => {
                 self.cam = vec2((self.t * 0.05).sin() * 240.0, (self.t * 0.04).cos() * 180.0);
                 self.world.update(dt, self.cam, self.t);
-                let layout = ui::menu_layout(screen_width(), screen_height());
+                let layout = ui::menu_layout(sw, sh);
                 if input.click {
                     for (i, r) in layout.species.iter().enumerate() {
                         if ui::contains(*r, input.mouse) {
@@ -350,6 +440,30 @@ impl App {
                 }
                 self.step_playing(dt, input);
             }
+            State::Draft => {
+                self.world.update_ambient(dt, self.t);
+                let l = hud::draft_layout(sw, sh);
+                let mut pick = input.digit.filter(|&d| d < self.cards.len());
+                if pick.is_none() && input.click {
+                    pick = l.cards.iter().position(|rc| ui::contains(*rc, input.mouse));
+                }
+                if let Some(i) = pick {
+                    self.pick_card(i);
+                } else if input.reroll || (input.click && ui::contains(l.reroll, input.mouse)) {
+                    self.reroll();
+                }
+            }
+            State::WaveClear => {
+                self.world.update_ambient(dt, self.t);
+                let l = hud::wave_layout(sw, sh);
+                let mut pick = input.digit.filter(|&d| d < self.cards.len());
+                if pick.is_none() && input.click {
+                    pick = l.cards.iter().position(|rc| ui::contains(*rc, input.mouse));
+                }
+                if let Some(i) = pick {
+                    self.pick_reward(i);
+                }
+            }
             State::Dying => {
                 self.die_t -= dt;
                 self.world.update_ambient(dt * 0.5, self.t);
@@ -360,7 +474,7 @@ impl App {
             }
             State::Over => {
                 self.world.update_ambient(dt * 0.4, self.t);
-                let l = hud::over_layout(screen_width(), screen_height());
+                let l = hud::over_layout(sw, sh);
                 if input.confirm || (input.click && ui::contains(l.retry, input.mouse)) {
                     self.start_run();
                 } else if input.click && ui::contains(l.menu, input.mouse) {
@@ -373,7 +487,7 @@ impl App {
                     self.state = State::Playing;
                     return;
                 }
-                let layout = ui::pause_layout(screen_width(), screen_height());
+                let layout = ui::pause_layout(sw, sh);
                 if input.click {
                     if ui::contains(layout.resume, input.mouse) {
                         self.state = State::Playing;
@@ -409,19 +523,24 @@ impl App {
         if self.state != State::Menu {
             wave::draw_portals(&self.wave, &mut self.renderer, cam, zoom, self.t);
             combat::draw_blasts(&self.blasts, &mut self.renderer, cam, zoom);
+            combat::draw_mines(&self.mines, &mut self.renderer, cam, zoom, self.t);
+            pickups::draw(&self.pickups, &mut self.renderer, cam, zoom, self.t);
             for e in &self.enemies {
                 enemy::draw(e, &mut self.renderer, cam, zoom, self.t);
             }
             combat::draw_ebullets(&self.ebullets, &mut self.renderer, cam, zoom);
             if self.player.alive {
                 self.player.draw(&mut self.renderer, cam, zoom, self.t);
-                combat::draw_orbit(&self.player, &mut self.renderer, cam, zoom);
+                weapons::draw(&self.player, &mut self.renderer, cam, zoom, self.t);
             }
             combat::draw_bullets(&self.bullets, &mut self.renderer, cam, zoom);
+            combat::draw_novas(&self.novas, &mut self.renderer, cam, zoom);
+            combat::draw_bolts(&self.bolts, &mut self.renderer, cam, zoom);
         }
         self.world.draw_particles(&mut self.renderer, cam, zoom);
         self.world.draw_snow(true);
         self.renderer.vignette();
+        let mouse: Vec2 = mouse_position().into();
         match self.state {
             State::Menu => self.draw_menu(sw, sh),
             State::Playing | State::Dying => {
@@ -430,13 +549,26 @@ impl App {
                     hud::banner(&self.banner.0, &self.banner.1, self.banner.2 / self.banner_max, sw, sh);
                 }
             }
+            State::Draft => {
+                hud::draw(&mut self.renderer, &self.run, &self.player, sw, sh);
+                let l = hud::draft_layout(sw, sh);
+                hud::draw_draft(&mut self.renderer, &l, &self.cards, &self.player, &self.run, self.draft_queue, mouse);
+                if self.banner.2 > 0.0 {
+                    hud::banner(&self.banner.0, &self.banner.1, self.banner.2 / self.banner_max, sw, sh);
+                }
+            }
+            State::WaveClear => {
+                hud::draw(&mut self.renderer, &self.run, &self.player, sw, sh);
+                let l = hud::wave_layout(sw, sh);
+                hud::draw_wave(&mut self.renderer, &l, &self.cards, &self.run, &self.player, self.wave_bonus, mouse);
+            }
             State::Paused => {
                 hud::draw(&mut self.renderer, &self.run, &self.player, sw, sh);
                 self.draw_pause(sw, sh);
             }
             State::Over => {
                 let l = hud::over_layout(sw, sh);
-                hud::draw_over(&self.run, &l, self.over_earned, self.over_record, mouse_position().into());
+                hud::draw_over(&self.run, &l, self.over_earned, self.over_record, mouse);
             }
         }
     }
@@ -504,6 +636,7 @@ async fn main() {
     let mut pending_target: Option<Vec2> = None;
     let mut pending_pause = false;
     let mut pending_confirm = false;
+    let mut pending_reroll = false;
     let mut pending_click = false;
     let mut pending_mouse = vec2(0.0, 0.0);
     let mut pending_digit: Option<usize> = None;
@@ -520,6 +653,9 @@ async fn main() {
         }
         if is_key_pressed(KeyCode::Enter) {
             pending_confirm = true;
+        }
+        if is_key_pressed(KeyCode::R) {
+            pending_reroll = true;
         }
         if is_key_pressed(KeyCode::Key1) {
             pending_digit = Some(0);
@@ -599,6 +735,7 @@ async fn main() {
                 dash_target: pending_target,
                 pause: pending_pause,
                 confirm: pending_confirm,
+                reroll: pending_reroll,
                 digit: pending_digit,
                 mouse: if pending_click { pending_mouse } else { mouse_position().into() },
                 click: pending_click,
@@ -607,6 +744,7 @@ async fn main() {
             pending_target = None;
             pending_pause = false;
             pending_confirm = false;
+            pending_reroll = false;
             pending_click = false;
             pending_digit = None;
             app.update(STEP, &input);

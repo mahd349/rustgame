@@ -3,13 +3,14 @@ use std::collections::HashMap;
 
 use macroquad::prelude::*;
 
-use crate::util::{clampf, hex, mix, smoothstep};
-
+// src/render.rs — patch 1: struct fields
 pub struct Renderer {
     glow_cache: HashMap<(u32, u32), Texture2D>,
     bg: Texture2D,
     ray: Texture2D,
     vignette: Texture2D,
+    danger: Texture2D,
+    quality: u8,
 }
 
 impl Renderer {

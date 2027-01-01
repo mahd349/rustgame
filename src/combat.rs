@@ -96,6 +96,7 @@ pub struct BoltFx {
     pub dur: f32,
 }
 
+// src/combat.rs — replace the whole `damage` function
 pub fn damage(e: &mut Enemy, dmg: f32, dir: Vec2, kb: f32, world: &mut World, crit_chance: f32) -> bool {
     if e.dead {
         return false;
@@ -107,6 +108,11 @@ pub fn damage(e: &mut Enemy, dmg: f32, dir: Vec2, kb: f32, world: &mut World, cr
     e.flash = 0.14;
     e.vel += dir * kb * def.kb;
     world.burst(e.pos, if crit { 7 } else { 3 }, if crit { content::AMBER } else { def.color }, if crit { 170.0 } else { 90.0 }, 0.24, 2.8);
+    crate::fx::number(e.pos + vec2(rand_f(-6.0, 6.0), -e.radius - 6.0), d, crit);
+    crate::audio::play(if crit { crate::audio::Sfx::Crit } else { crate::audio::Sfx::Hit });
+    if crit {
+        crate::fx::shake(1.6);
+    }
     if e.hp <= 0.0 {
         e.dead = true;
     }
@@ -209,6 +215,7 @@ pub fn update_blasts(list: &mut Vec<Blast>, p: &mut Player, world: &mut World, e
         if b.t >= b.delay {
             world.burst(b.pos, 24, b.color, 260.0, 0.65, 6.0);
             *ev_shake += 8.0;
+            crate::audio::play(crate::audio::Sfx::Boom);
             if p.alive && dist2(p.pos, b.pos) < b.r * b.r {
                 p.take_damage(b.dmg, world);
             }
@@ -267,6 +274,17 @@ pub fn update_mines(list: &mut Vec<Mine>, enemies: &[Enemy], novas: &mut Vec<Nov
             }
             world.burst(m.pos, 20, content::LIME, 220.0, 0.6, 5.0);
             ev.shake += 5.0;
+        if def.boss {
+            crate::audio::play(crate::audio::Sfx::Boom);
+            crate::fx::hit_stop(0.14);
+            crate::fx::flash(content::AMBER, 0.34);
+        } else if e.elite {
+            crate::audio::play(crate::audio::Sfx::EliteKill);
+            crate::fx::hit_stop(0.045);
+        } else {
+            crate::audio::play(crate::audio::Sfx::Kill);
+        }
+            crate::audio::play(crate::audio::Sfx::Boom);
             list.swap_remove(i);
         } else {
             i += 1;

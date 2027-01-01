@@ -1,7 +1,7 @@
 # Cargo.toml
 [package]
 name = "zharfa"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
@@ -12,5 +12,5 @@ serde_json = "1"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true

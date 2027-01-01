@@ -1,22 +1,23 @@
 // src/pickups.rs
-use std::f32::consts::TAU;
-
 use macroquad::prelude::*;
 
-use crate::content::{self, PLAYER_RADIUS};
+use crate::content::{self, ITEMS, PLAYER_RADIUS};
+use crate::items;
 use crate::player::Player;
 use crate::render::Renderer;
 use crate::util::{clampf, hex, mix, rand_f, w2s};
 use crate::world::World;
 use crate::Run;
 
-pub const MAX_PICKUPS: usize = 240;
+pub const MAX_PICKUPS: usize = 260;
 
 #[derive(Clone, Copy)]
 pub enum PickupKind {
     Xp,
     Pearl,
     Heal,
+    Potion(usize),
+    Relic,
 }
 
 pub struct Pickup {
@@ -31,15 +32,10 @@ pub fn spawn(out: &mut Vec<Pickup>, pos: Vec2, kind: PickupKind, value: f32) {
     if out.len() >= MAX_PICKUPS {
         return;
     }
-    out.push(Pickup {
-        pos,
-        vel: vec2(rand_f(-60.0, 60.0), rand_f(-60.0, 60.0)),
-        kind,
-        value,
-        t: 0.0,
-    });
+    out.push(Pickup { pos, vel: vec2(rand_f(-60.0, 60.0), rand_f(-60.0, 60.0)), kind, value, t: 0.0 });
 }
 
+/// Returns levels gained this step.
 pub fn update(list: &mut Vec<Pickup>, p: &mut Player, run: &mut Run, world: &mut World, dt: f32) -> u32 {
     let mut levels = 0;
     let mr = p.stats.magnet;
@@ -53,10 +49,9 @@ pub fn update(list: &mut Vec<Pickup>, p: &mut Player, run: &mut Run, world: &mut
             let pull = if g.t > 7.0 { 260.0 } else { mix(700.0, 180.0, clampf(d / mr, 0.0, 1.0)) };
             g.vel += to / d * pull * dt;
         }
-        let drag = 0.16f32.powf(dt);
-        g.vel *= drag;
+        g.vel *= 0.16f32.powf(dt);
         g.pos += g.vel * dt;
-        if p.alive && d < PLAYER_RADIUS + 10.0 {
+        if p.alive && d < PLAYER_RADIUS + 12.0 {
             match g.kind {
                 PickupKind::Xp => {
                     levels += p.add_xp(g.value);
@@ -69,6 +64,22 @@ pub fn update(list: &mut Vec<Pickup>, p: &mut Player, run: &mut Run, world: &mut
                 PickupKind::Heal => {
                     p.heal(g.value);
                     world.burst(g.pos, 8, content::OK, 110.0, 0.4, 4.0);
+                }
+                PickupKind::Potion(idx) => {
+                    if items::grant(p, idx) {
+                        run.potions_found += 1;
+                        world.burst(g.pos, 12, ITEMS[idx].color, 140.0, 0.5, 4.0);
+                    } else {
+                        p.heal(8.0);
+                        world.burst(g.pos, 6, content::OK, 90.0, 0.3, 3.0);
+                    }
+                }
+                PickupKind::Relic => {
+                    p.relics += 1;
+                    p.recalc();
+                    p.heal(content::RELIC_HP);
+                    run.relics_found += 1;
+                    world.burst(g.pos, 26, content::AMBER, 220.0, 0.8, 6.0);
                 }
             }
             list.swap_remove(i);
@@ -91,6 +102,8 @@ pub fn draw(list: &[Pickup], r: &mut Renderer, cam: Vec2, zoom: f32, t: f32) {
             PickupKind::Xp => (content::CYAN, 5.0),
             PickupKind::Pearl => (content::AMBER, 6.0),
             PickupKind::Heal => (content::OK, 6.0),
+            PickupKind::Potion(i) => (ITEMS[i].color, 8.0),
+            PickupKind::Relic => (content::YELLOW, 10.0),
         };
         let rad = rad * zoom;
         let pu = 1.0 + (t * 5.0 + g.pos.x * 0.05).sin() * 0.18;
@@ -111,7 +124,21 @@ pub fn draw(list: &[Pickup], r: &mut Renderer, cam: Vec2, zoom: f32, t: f32) {
                 draw_rectangle(s.x - rad * 0.28, s.y - rad, rad * 0.56, rad * 2.0, hex(col, 0.95));
                 draw_rectangle(s.x - rad, s.y - rad * 0.28, rad * 2.0, rad * 0.56, hex(col, 0.95));
             }
+            PickupKind::Potion(_) => {
+                draw_rectangle(s.x - rad * 0.32, s.y - rad, rad * 0.64, rad * 0.5, hex(col, 0.9));
+                draw_triangle(vec2(s.x - rad * 0.75, s.y + rad), vec2(s.x + rad * 0.75, s.y + rad), vec2(s.x, s.y - rad * 0.5), hex(col, 0.85));
+                draw_circle_lines(s.x, s.y + rad * 0.35, rad * 0.72, 1.4, hex(0xffffff, 0.6));
+            }
+            PickupKind::Relic => {
+                let a = t * 0.9;
+                for k in 0..4 {
+                    let ang = a + k as f32 * std::f32::consts::FRAC_PI_2;
+                    let d = vec2(ang.cos(), ang.sin());
+                    let side = vec2(-d.y, d.x);
+                    draw_triangle(s + d * rad, s + side * rad * 0.42, s - side * rad * 0.42, hex(col, 0.9));
+                }
+                draw_circle(s.x, s.y, rad * 0.4, hex(0xffffff, 0.85));
+            }
         }
     }
-    let _ = TAU;
 }
